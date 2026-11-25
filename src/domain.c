@@ -1,0 +1,235 @@
+#include "internal.h"
+
+typedef struct { Mode mode; size_t minimum; const char *words[6]; } Clause;
+static const Clause clauses[]={
+#include "clauses.inc"
+};
+static const Clause *head(const Parser *p,size_t i,Mode mode) {
+    size_t j,k;
+    if (!has(p,i,mode==DFM_MAT ? F_MAT_CLAUSE : F_FILL_CLAUSE) || at(p,nonl(p,name_end(p,i)),"=")) return NULL;
+    for (j=0;j<sizeof(clauses)/sizeof(*clauses);j++) if (clauses[j].mode==mode) {
+        for (k=0;clauses[j].words[k] && at(p,i+k,clauses[j].words[k]);k++) {}
+        if (!clauses[j].words[k]) return clauses+j;
+    }
+    return NULL;
+}
+static int boundary(const Parser *p,size_t i,Mode mode,int needs) {
+    if (i>=p->limit || p->t[i].tag==T_PP || p->t[i].tag==T_AT || at(p,i,"}")||at(p,i,")")||at(p,i,"]")) return 1;
+    if (at(p,i,"WIDTH")||at(p,i,"LENGTH")) {
+        size_t next=i+1;
+        if (needs || next==p->limit || p->t[next].tag==T_NL || p->t[next].tag==T_PP ||
+            at(p,next,"WIDTH")||at(p,next,"LENGTH")||head(p,next,mode))
+            return at(p,nonl(p,name_end(p,i)),"=")||rule_brace(p,i)!=SIZE_MAX;
+    }
+    return head(p,i,mode)!=NULL || starts_line(p,i) || op_start(p,i);
+}
+static int perc_name(const Parser *p,size_t i) {
+    return at(p,i,"(") || (part(p,i) && (has(p,i,F_PERC_CLAUSE) || (!starts_line(p,i) && !op_start(p,i))));
+}
+static int pp_if(const Parser *p,size_t i) { return at(p,i,"#IFDEF")||at(p,i,"#IFNDEF")||at(p,i,"#IFDEF_EXP"); }
+int domain_item(const Parser *p,size_t i,Mode mode) {
+    if (pp_if(p,i)) {
+        size_t depth=0; int saw=0;
+        while ((i=nonl(p,i))<p->limit) {
+            if (p->t[i].tag==T_PP) {
+                if (pp_if(p,i)) depth++;
+                else if (at(p,i,"#ENDIF")) { if (!--depth) return mode==PERC || saw; }
+                else if (!at(p,i,"#ELSE") && (mode==PERC || (!at(p,i,"#DEFINE")&&!at(p,i,"#UNDEFINE")&&!at(p,i,"#INCLUDE")))) return 0;
+                while (i<p->limit && p->t[i].tag!=T_NL) i++;
+            } else if (mode==PERC) {
+                if (at(p,i,"(")||at(p,i,")")) i++;
+                else { if (!perc_name(p,i)) return 0; i=name_end(p,i); }
+            } else {
+                size_t depth_arg=0;
+                const Clause *c;
+                if (p->t[i].tag==T_AT) { i++; continue; }
+                c=head(p,i,mode);
+                if (!c && (mode==DFM_MAT || boundary(p,i,mode,0))) return 0;
+                saw=1;
+                if (c) { size_t k=0; while (c->words[k++]) i++; } else i++;
+                while (i<p->limit) {
+                    if (!depth_arg && p->t[i].tag!=T_NL && boundary(p,i,mode,0)) break;
+                    if (at(p,i,"[")||at(p,i,"(")) depth_arg++;
+                    else if (depth_arg && (at(p,i,"]")||at(p,i,")"))) depth_arg--;
+                    i++;
+                }
+            }
+        }
+        return 0;
+    }
+    if (mode==PERC) return perc_name(p,i);
+    return i<p->limit && (p->t[i].tag==T_AT || at(p,i,"#DEFINE") || at(p,i,"#UNDEFINE")||at(p,i,"#INCLUDE") ||
+           head(p,i,mode) || (mode==DFM_FILL && can_expr(p,i) && !boundary(p,i,mode,0)));
+}
+static V *arguments(Parser *p,Mode mode,size_t minimum) {
+    Doc *d=p->d;
+    V *args=list(d);
+    for (;;) {
+        size_t i=nonl(p,p->i);
+        V *v;
+        if (boundary(p,i,mode,svrf_count(args)<minimum)) break;
+        p->i=i;
+        if (take(p,"[")) {
+            V *items;
+            v=node(d,N_BracketExpr,range(p,i,p->i)); items=array_field(d,v,"items");
+            p->i=nonl(p,p->i);
+            while (!take(p,"]")) { add(d,items,expr(p,0,MODIFIER)); p->i=nonl(p,p->i); }
+        } else if (has(p,i,F_COMPARISON_SYMBOLS)) {
+            p->i++; v=node(d,N_Constraint,range(p,i,p->i)); field(v,"op",strv(d,spelling(p,i))); field(v,"value",expr(p,35,SCALAR));
+        } else v=expr(p,35,MODIFIER);
+        ((Node *)v)->span=range(p,i,p->i); add(d,args,v);
+    }
+    return args;
+}
+static V *proc(Parser *p) {
+    size_t a=p->i; Str s=name(p,1);
+    V *n=node(p->d,N_StringLiteral,range(p,a,p->i)); field(n,"value",strv(p->d,s)); return n;
+}
+V *domain_statement(Parser *p,Mode mode) {
+    size_t a=p->i,k;
+    Doc *d=p->d;
+    V *n,*items;
+    const Clause *c;
+    if (mode==PERC) {
+        if (take(p,"(")) {
+            n=node(d,N_PercGroup,range(p,a,p->i)); items=array_field(d,n,"items");
+            for (;;) {
+                p->i=nonl(p,p->i);
+                if (take(p,")")) break;
+                add(d,items,proc(p));
+            }
+        } else if (has(p,a,F_PERC_CLAUSE)) {
+            V *args;
+            n=node(d,N_Directive,range(p,a,a+1)); items=array_field(d,n,"keywords"); args=array_field(d,n,"arguments");
+            add(d,items,strv(d,spelling(p,p->i++)));
+            if (at(p,a,"INIT")||at(p,a,"PATTERN")||at(p,a,"XFORM")) add(d,args,proc(p));
+            else if (at(p,a,"SELECTTYPE")) {
+                if (!part(p,p->i)) syntax(p,"Expected SELECTTYPE keyword");
+                add(d,items,strv(d,spelling(p,p->i++)));
+            }
+        } else return proc(p);
+        return n;
+    }
+    c=head(p,a,mode);
+    n=node(d,N_DfmClause,range(p,a,a)); items=array_field(d,n,"keywords");
+    for (k=0;c && c->words[k];k++) { add(d,items,strv(d,spelling(p,p->i++))); }
+    field(n,"arguments",arguments(p,mode,c ? c->minimum : 0)); return n;
+}
+V *domain_header(Parser *p,int perc) {
+    Doc *d=p->d; size_t a=p->i;
+    V *n=node(d,perc ? N_PercLoad : N_DfmSpec,range(p,a,a+2));
+    p->i+=2;
+    if (perc) field(n,"function",strv(d,name(p,0)));
+    else {
+        field(n,"kind",strv(d,spelling(p,p->i++)));
+        field(n,"variant",strv(d,has(p,p->i,F_FILL_VARIANT) ? spelling(p,p->i++) : lit("")));
+        field(n,"name",strv(d,name(p,0)));
+        field(n,"arguments",arguments(p,DFM_FILL,0));
+    }
+    field(n,"body",sequence(p,perc ? PERC : DFM_FILL,NULL,1)); return n;
+}
+static V *via_spec(Parser *p,size_t a) {
+    static const char *const keys[]={"VIASHAPE","ENC1","ENC2"};
+    Doc *d=p->d; size_t i,j;
+    V *n=node(d,N_DfmSpec,range(p,a,p->i)),*body=array_field(d,n,"body");
+    field(n,"kind",strv(d,lit("VIA"))); field(n,"variant",strv(d,lit("")));
+    field(n,"name",strv(d,name(p,0))); array_field(d,n,"arguments");
+    for (i=0;i<3;i++) {
+        size_t b=p->i=nonl(p,p->i);
+        V *cl,*args;
+        expect(p,keys[i]); cl=node(d,N_DfmClause,range(p,b,p->i));
+        add(d,array_field(d,cl,"keywords"),strv(d,lit(keys[i]))); args=array_field(d,cl,"arguments");
+        for (j=0;j<2;j++) {
+            size_t k=nonl(p,p->i);
+            if (!can_expr(p,k)||at(p,k,"ENC1")||at(p,k,"ENC2")||starts_line(p,k)) break;
+            p->i=k; add(d,args,expr(p,50,MODIFIER));
+        }
+        if (!svrf_count(args)) syntax(p,"Via clause requires one or two dimensions");
+        ((Node *)cl)->span=range(p,b,p->i); add(d,body,cl);
+    }
+    return n;
+}
+static V *local_name(Parser *p) {
+    if (p->i>=p->limit || (p->t[p->i].tag!=T_ID && p->t[p->i].tag!=T_STR)) syntax(p,"Expected a local SVRF name");
+    return strv(p->d,spelling(p,p->i++));
+}
+static void local_body(Parser *p,V *n) {
+    const unsigned char *s=(const unsigned char *)p->d->src;
+    size_t open=p->i,j,depth=1,start,end,first;
+    Temp *mem=NULL;
+    Parser sub=*p;
+    expect(p,"["); j=p->i;
+    while (j<p->limit) {
+        if (at(p,j,"[")) depth++;
+        if (at(p,j,"]") && !--depth) break;
+        j++;
+    }
+    if (j>=p->limit) syntax(p,"Expected ']' after local SVRF body");
+    start=p->t[open].b.byte; end=p->t[j].a.byte;
+    while (start<end && strchr(" \t\f\v\r\n",s[start])) start++;
+    while (end>start && strchr(" \t\f\v\r\n",s[end-1])) end--;
+    first=start;
+    if (end-start>=4 && s[start]=='/' && s[start+1]=='*')
+        for (first=start+2;first+1<end && !(s[first]=='*' && s[first+1]=='/');first++) {}
+    sub.arities=NULL;
+    if (first>start && first+2==end) {
+        Pos origin=p->t[open].b; size_t bad;
+        advance_position(s,&origin,start+2); sub.i=0;
+        mem=lex(p->d,origin,end-2,p->probe,&sub.t,&sub.n,&bad);
+        sub.limit=sub.n-1; field(n,"wrapped",boolv(1));
+    } else { sub.i=open+1; sub.limit=j; field(n,"wrapped",boolv(0)); }
+    field(n,"body",sequence(&sub,TOP,NULL,0)); if (mem) temp_drop(p->d,mem);
+    p->i=j+1;
+}
+V *named_dfm_spec(Parser *p) {
+    size_t a=p->i,j;
+    Doc *d=p->d; V *n,*inputs,*outputs,*vars;
+    p->i+=3; if (at(p,a+2,"VIA")) return via_spec(p,a);
+    n=node(d,N_LocalSvrf,range(p,a,p->i)); field(n,"name",strv(d,name(p,0)));
+    inputs=array_field(d,n,"inputs"); outputs=array_field(d,n,"outputs"); vars=array_field(d,n,"variables");
+    p->i=nonl(p,p->i); expect(p,"("); p->i=nonl(p,p->i);
+    do {
+        V *id=local_name(p); int nodal=take(p,"(");
+        if (nodal) { expect(p,"NODAL"); expect(p,")"); }
+        add(d,inputs,pair(d,id,boolv(nodal))); p->i=nonl(p,p->i);
+    } while (!at(p,p->i,":"));
+    j=p->i; expect(p,":");
+    if (p->t[j-1].b.byte==p->t[j].a.byte || p->t[j].b.byte==p->t[p->i].a.byte) syntax(p,"Local SVRF requires whitespace around ':'");
+    p->i=nonl(p,p->i);
+    do { add(d,outputs,local_name(p)); p->i=nonl(p,p->i); } while (!take(p,")"));
+    p->i=nonl(p,p->i);
+    if (take(p,"VARIABLES")) {
+        expect(p,"["); p->i=nonl(p,p->i);
+        do {
+            V *id=local_name(p),*def=NULL;
+            if (take(p,"=")) {
+                size_t b=p->i; int neg=take(p,"-"); Str val;
+                if (!neg) take(p,"+");
+                if (p->i>=p->limit || p->t[p->i].tag!=T_NUM) syntax(p,"Expected numeric local variable default");
+                val=raw(p,p->i++); def=node(d,N_NumberLiteral,range(p,b,p->i));
+                field(def,"value",numv(d,neg ? join(d,lit("-"),val) : val));
+            }
+            add(d,vars,pair(d,id,def)); p->i=nonl(p,p->i);
+        } while (!take(p,"]"));
+        p->i=nonl(p,p->i);
+    }
+    local_body(p,n);
+    j=nonl(p,p->i);
+    if (at(p,j,"CENTER") && !starts_line(p,j)) { p->i=j+1; field(n,"center",boolv(1)); }
+    else field(n,"center",boolv(0));
+    return n;
+}
+int fill_continuation(V *n,int prev) {
+    size_t i,k;
+    if (is_node(n,N_DfmSpec)) return !equals(svrf_text(get(n,"kind")),"VIA");
+    if (is_node(n,N_DfmClause)||is_node(n,N_Define)||is_node(n,N_Include)) return prev;
+    if (is_node(n,N_IfDef)||is_node(n,N_IfDefExp)) {
+        for (i=0;i<2;i++) {
+            List *body=(List *)get(n,i ? "else_body" : "then_body");
+            int active=prev;
+            for (k=0;k<body->n;k++) active=fill_continuation(body->items[k],active);
+            if (active) return 1;
+        }
+    }
+    return 0;
+}
