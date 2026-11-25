@@ -24,7 +24,8 @@ def public_inputs(ref, extended):
     groups = ("parser", "updated_deck_syntax", "manual_gaps", "manual_accuracy", "documented_forms", "expression_contexts",
               "normalizer", "modifier_contracts", "clause_cst", "conditional_symbols",
               "validation", "semantic_passes", "operation_normalizer", "include_expansion",
-              "ast_traversal_helpers", "svrf_constructs", "segmenter", "golden_snapshots")
+              "ast_traversal_helpers", "svrf_constructs", "segmenter", "golden_snapshots",
+              "operation_continuations", "tvf_script", "command_dictionary")
     suites.append(loader.loadTestsFromNames(["tests.test_" + g for g in groups]))
     current = None
     original = Parser.parse

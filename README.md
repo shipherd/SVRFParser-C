@@ -70,7 +70,7 @@ svrfparse --practical --manifest symbols.json --companion definitions.13a --summ
 ```
 
 - Standalone `INCLUDE` and `#INCLUDE` expand **before parsing**. An include may supply just part of an expression or rule body. Relative paths resolve against `--run-directory` or the process working directory, not the including file's directory. For a deck on stdin, pass `--run-directory` to enable expansion.
-- Both conditional branches are checked, not executed. Standalone includes inside ordinary block comments can expand; disable this with `--ignore-commented-includes`. Embedded filename-list arguments, TVF scripts, and opaque or partially parsed protected payloads never trigger reads. Use `--no-includes` to skip expansion entirely.
+- Both conditional branches are checked, not executed. Standalone includes inside ordinary block comments can expand; disable this with `--ignore-commented-includes`. Embedded filename-list arguments, Tcl code, and opaque or partially parsed protected payloads never trigger reads. Only statically extracted SVRF in a TVF wrapper can supply includes. Use `--no-includes` to skip expansion entirely.
 - Validation checks scopes, conditional availability, declaration order, macro arity and recursion, and supported directive and operation contracts. For example, `RESOLUTION` needs positive integers, `CONNECT` accepts at most 32 layers, and `DFM DV ANALYZE` requires an input layer and an `RDB` filename. `--strict` also promotes selected semantic warnings.
 - `--practical` groups repeated unresolved references and can use a JSON manifest to acknowledge known external names. Strict validation does not suppress them. A manifest can contain global names or per-file rules; its globs select **policies**, not input files. For example: `{"external_symbols":["TECH_NET"],"rules":[{"file_globs":["*.15a"],"scalar_parameters":["GRID_STEP"]}]}`.
 - To classify unresolved references using sibling definitions, pass candidates explicitly with repeatable `--companion FILE`. Unlike the Python implementation, the C library does not enumerate siblings. Use `--no-classify-external` to leave unresolved layer references unclassified.
@@ -106,12 +106,20 @@ For in-memory validation, set a real `filename`, a `run_directory`, or a custom 
 | Construct | What to expect in the tree |
 | --- | --- |
 | Rules and layers | Full rule names retain compact colon and numeric components. `LayerMap` stores exact `gds_num`/`type_num` selectors as integers and ranges as arrays of `Constraint` nodes. `internal_num` is the target layer; `target_texttype` is nullable. |
-| Geometry and connectivity | `INTERNAL`, `EXTERNAL`, and `ENCLOSURE` normalize to `INT`, `EXT`, and `ENC`. `EXPAND EDGE`, `GROW`, and `SHRINK` separate directional distances from layer operands. `WITH EDGE` supports a count before the second layer; `SCONNECT` preserves quoted `LINK` names and `ABUT ALSO`. |
+| Geometry and connectivity | `INTERNAL`, `EXTERNAL`, and `ENCLOSURE` normalize to `INT`, `EXT`, and `ENC`. `GROW`, `SHRINK`, and `EXPAND EDGE` may take their layer on the line after a directional distance, without merging an independent expression after a complete operation. `WITH EDGE` supports a count before the second layer. `CONNECT` and `SCONNECT` preserve ordered quoted and qualified layer names; `BY`, `LINK`, and `ABUT ALSO` clauses can continue across lines. |
 | Devices and macros | `Device` distinguishes pins and swap lists from net, shape, text, signature, and template clauses. `#UNDEFINE` retires a definition on its branch. Standalone and inline macro calls are checked without expansion; `FMACRO` needs `#USING KEYWORD FMACRO`. |
 | DFM and local SVRF | `DFM SPEC VIA` preserves ordered `VIASHAPE`, `ENC1`, and `ENC2` clauses. `LocalSvrf` keeps input names and `NODAL` flags, outputs, variable defaults, plain or comment-wrapped parsed bodies, and `CENTER`. Visible outer variables are available inside; unrelated outer layers and local results do not cross that boundary. |
 | TVF, PERC, and protected text | `TVF FUNCTION` keeps its original bracketed Tcl script as its last argument. PERC procedure names retain case. Between `#ENCRYPT` or `#DECRYPT` and `#ENDCRYPT`, recognizable plaintext is parsed and payload is preserved; `parse_status` distinguishes `plaintext`, `partial`, and `opaque`. |
 
-Whole `#!tvf` scripts and rules created only by executing Tcl or macros are outside scope. Recognition of a statement is not proof that all of its options or their geometric effects are validated.
+`DFM COPY` input lists can span lines. A `NET AREA RATIO` operation can own conditional `ACCUMULATE` and `RDB` fragments, represented by `IfDef` and `OperationClause`. Grouped `DFM DP` arguments retain their source order without specialized option validation. Device macros can contain `DeviceAuxLayers`, property programs, and conditional `PropertyDeclaration` nodes. `PATHCHK` accepts an optional layer and selection options such as `PORTS ALSO`.
+
+A `#!tvf` file produces a `TvfScript` node containing the original `content` and a `body` of SVRF statements from consecutive, literal, top-level `tvf::VERBATIM { ... }` commands. Parsing stops at the first command that requires Tcl evaluation, even if later text resembles SVRF. The wrapper's `parse_status` is `literal`, `partial`, or `opaque`; a partial result carries a diagnostic, is rejected by `--strict`, and does not pass validation. The formatter preserves the wrapper source. No Tcl or macros are executed.
+
+The compiled dictionary covers 760 distinct primary commands from 771 of 829 reference topics. It distinguishes operations from similarly named specifications, such as `DFM PATTERN MATCH` versus `DFM PATTERN MATCH REPORT`. Validation checks 335 literal forms across 162 closed-choice commands and uses documented minimum positional counts for 224 more. Other operations and directives can have specialized validators. A dictionary entry alone is not full grammar support; the 58 topics without a local usage line do not supply detailed option grammars.
+
+In particular, recognizing `DFM PATTERN MATCH` and `DRC EXECUTE LUP_GROW` does not validate every pattern option or keyword/value position in those operations.
+
+`NET INTERACT` accepts either prefix or infix placement and requires two layers and a constraint. `EXPAND TEXT` preserves the wildcard pattern, optional layer, `BY` distance expression, and text selection flags. `DFM DEFAULTS` validates options against the selected operation. The two `DFM SPEC VIA REDUNDANCY` variants preserve connectivity definitions in ordered `DfmClause` nodes, check their delimiters and target markers, and do not compute physical connectivity. No external manual, table file, or Python installation is needed at runtime.
 
 ## Tests
 
@@ -131,7 +139,7 @@ cmake --preset gcc "-DSVRF_PYTHON_REFERENCE:PATH=$python_parser"
 ctest --preset gcc -L reference
 ```
 
-Omit `-L reference` to run all registered tests. On the public suite, all **878** normalized trees, strict parse outcomes, validation diagnostic code/severity multisets (includes off), and dialect profiles match. All **862** clean inputs survive a C format/reparse round trip; all **4** fatal lexical cases match status and location. These are regression checks against the reference implementation, not Calibre certification.
+Omit `-L reference` to run all registered tests. On all **1,731** public inputs, C and Python agreed on normalized trees, strict parse outcomes, validation diagnostic codes and severities (including their counts, with include expansion off), and dialect profiles. All **1,682** clean inputs survived a C format/reparse round trip. All **5** fatal lexical cases matched on status and location. These are regression checks against the Python parser, not Calibre certification.
 
 To compare a directory of your own decks, use the same PowerShell session:
 
@@ -141,3 +149,5 @@ python -B tests/corpus.py "$pythonParser" build/msvc/svrfparse.exe "$decks" --jo
 ```
 
 The corpus check tries every file recursively. It compares ordered rule names, whole trees, and diagnostics, and checks recognizable layer declarations against the source. Output is aggregate; it does not print deck paths or source. Full-tree differences can still occur on real decks even when the rule names match.
+
+In the **pre-fix** 2026-11-25 warm-cache benchmark (189 files, 769.31 MiB), the Release CLI took 23.233 s with MSVC and 23.217 s with GCC, versus 1,051.567 s for Python. That benchmark predates static TVF extraction and is not a timing of the current parser. The companion Python project's `BENCHMARK.md` separates those timings from the post-fix accuracy checks.

@@ -135,6 +135,46 @@ const OperationSpec *operation_at(const Parser *p,size_t a,size_t *end) {
     }
     *end=a+1; return NULL;
 }
+static void directional_geometry(Parser *p,Str op,V *args,V *modifiers) {
+    Doc *d=p->d;
+    int expand=equals(op,"EXPAND EDGE");
+    for (;;) {
+        Parser view;
+        const Parser *look=&view;
+        statement_lookahead(p,&view);
+        size_t i=nonl(look,look->i),j=nonl(look,i+1);
+        int direction=at(look,j,"BY") && (expand ?
+            (at(look,i,"IN")||at(look,i,"INSIDE")||at(look,i,"OUT")||at(look,i,"OUTSIDE")||at(look,i,"EXTEND")) :
+            (at(look,i,"TOP")||at(look,i,"BOTTOM")||at(look,i,"LEFT")||at(look,i,"RIGHT")));
+        int corner=expand && at(look,i,"CORNER") && at(look,j,"FILL");
+        int sequential=equals(op,"GROW") && at(look,i,"SEQUENTIAL");
+        int by=at(look,i,"BY");
+        if ((i!=p->i || i>=p->limit) && starts_line(look,i)) break;
+        if (!direction && !by && !corner && !sequential &&
+            (svrf_count(args) || !can_expr(look,i) || starts_line(look,i))) break;
+        claim_token(p,look,(direction || corner) ? j : i);
+        if (direction) {
+            add(d,modifiers,strv(d,at(p,i,"IN") ? lit("INSIDE") : at(p,i,"OUT") ? lit("OUTSIDE") : spelling(p,i)));
+            i=j;
+        }
+        if (direction || by) {
+            int factor;
+            statement_lookahead(p,&view); j=nonl(look,i+1);
+            factor=expand && at(look,j,"FACTOR");
+            if (factor) {
+                claim_token(p,look,j); i=j;
+                statement_lookahead(p,&view); j=nonl(look,i+1);
+            }
+            if (!can_expr(look,j) || (j>i+1 && starts_line(look,j))) {
+                p->i=i; syntax(p,"Expected a distance");
+            }
+            claim_token(p,look,j); p->i=j;
+            add(d,modifiers,pair(d,strv(d,lit(factor ? "BY FACTOR" : "BY")),expr(p,35,SCALAR)));
+        } else if (corner) { p->i=j+1; add(d,modifiers,strv(d,lit("CORNER FILL"))); }
+        else if (sequential) { p->i=i+1; add(d,modifiers,strv(d,lit("SEQUENTIAL"))); }
+        else { p->i=i; add(d,args,expr(p,35,LAYER)); }
+    }
+}
 static V *generic(Parser *p,size_t a,V *left) {
     Doc *d=p->d;
     const OperationSpec *spec;
@@ -160,27 +200,35 @@ static V *generic(Parser *p,size_t a,V *left) {
         else if (at(p,a,"RET")) starters|=F_RET_OPTION_STARTERS;
     }
     if (equals(op,"DFM DV") && (at(p,p->i,"OVERRIDE")||at(p,p->i,"ANALYZE")||at(p,p->i,"INTERACT"))) op=append_word(p,op);
+    {
+        size_t end=a; const ManualCommand *m=manual_at(p,a,&end);
+        if (m && m->route==M_OPERATION && end>=p->i) {
+            op=lit(m->name); p->i=end;
+            if (!strncmp(m->name,"DFM PROPERTY ",13)) { dfm=1; starters|=F_DFM_PROPERTY_MODIFIERS; }
+            if (!strncmp(m->name,"DFM RDB ",8)) { strategy="dfm_rdb"; parens=1; }
+        }
+    }
     n=operation(p,op,a); args=get(n,"operands"); cs=get(n,"constraints"); ms=get(n,"modifiers");
     if (left) add(d,args,left);
-    if (!strcmp(strategy,"directional_geometry")) {
-        int expand=equals(op,"EXPAND EDGE");
-        for (;;) {
-            size_t i=nonl(p,p->i),j=nonl(p,i+1);
-            int direction=expand ? (at(p,i,"IN")||at(p,i,"INSIDE")||at(p,i,"OUT")||at(p,i,"OUTSIDE")||at(p,i,"EXTEND")) :
-                                   (at(p,i,"TOP")||at(p,i,"BOTTOM")||at(p,i,"LEFT")||at(p,i,"RIGHT"));
-            if (direction && at(p,j,"BY")) {
-                add(d,ms,strv(d,at(p,i,"IN") ? lit("INSIDE") : at(p,i,"OUT") ? lit("OUTSIDE") : spelling(p,i)));
-                i=j;
+    if (!strcmp(strategy,"expand_text")) {
+        const char *options[][2]={{"PRIMARY","ONLY"},{"CASE","SENSITIVE"}};
+        size_t j;
+        p->i=nonl(p,p->i);
+        if (at(p,p->i,"BY") || (!can_expr(p,p->i) && !at(p,p->i,"?"))) syntax(p,"EXPAND TEXT requires a text name or pattern");
+        add(d,args,filter_name(p,1)); p->i=nonl(p,p->i);
+        if (!at(p,p->i,"BY")) { add(d,args,expr(p,50,LAYER)); p->i=nonl(p,p->i); }
+        expect(p,"BY"); add(d,ms,pair(d,strv(d,lit("BY")),expr(p,35,SCALAR)));
+        for (j=0;j<2;j++) {
+            size_t pos=nonl(p,p->i);
+            if (at(p,pos,options[j][0]) && !starts_line(p,pos)) {
+                p->i=nonl(p,pos+1); expect(p,options[j][1]);
+                add(d,ms,strv(d,pack(p,pos,p->i,1,0,1)));
             }
-            if (at(p,i,"BY")) {
-                int factor;
-                p->i=nonl(p,i+1); factor=expand && take(p,"FACTOR"); p->i=nonl(p,p->i);
-                add(d,ms,pair(d,strv(d,lit(factor ? "BY FACTOR" : "BY")),expr(p,35,SCALAR)));
-            } else if (expand && at(p,i,"CORNER") && at(p,j,"FILL")) { p->i=j+1; add(d,ms,strv(d,lit("CORNER FILL"))); }
-            else if (equals(op,"GROW") && at(p,i,"SEQUENTIAL")) { p->i=i+1; add(d,ms,strv(d,lit("SEQUENTIAL"))); }
-            else if (!svrf_count(args) && can_expr(p,i) && !starts_line(p,i)) { p->i=i; add(d,args,expr(p,35,LAYER)); }
-            else break;
         }
+        return n;
+    }
+    if (!strcmp(strategy,"directional_geometry")) {
+        directional_geometry(p,op,args,ms);
         return n;
     }
     if (!strcmp(strategy,"fixed_geometry")) {
@@ -228,8 +276,19 @@ static V *generic(Parser *p,size_t a,V *left) {
         if (endargs(p)) break;
         if (equals(op,"DFM DV OVERRIDE") && !svrf_count(args) && at(p,p->i,"CMACRO")) add(d,args,macro_invocation(p,1));
         else if (comparison(p)) add(d,cs,constraint(p));
-        else if (has(p,p->i,starters) || (starters&F_RET_OPTION_STARTERS && at(p,p->i,"EMULATION")) ||
-                 (parens && at(p,p->i,"("))) { operation_modifiers(p,ms,dfm,parens,op.size>7 && equals(sub(op,0,7),"DFM DV ")); break; }
+        else if (parens && at(p,p->i,"(")) {
+            size_t begin=p->i++,depth=1;
+            while (p->i<p->limit && depth) {
+                if (take(p,"(")) depth++; else if (take(p,")")) depth--; else p->i++;
+            }
+            if (depth) syntax(p,"Expected ')'");
+            add(d,args,operation_clause(p,begin,p->i));
+        }
+        else if (has(p,p->i,starters) || (!strcmp(strategy,"pathchk") && pathchk_option(p,p->i)) ||
+                 (equals(op,"NET AREA RATIO") && at(p,p->i,"ACCUMULATE")) ||
+                 (starters&F_RET_OPTION_STARTERS && at(p,p->i,"EMULATION"))) {
+            operation_modifiers(p,ms,dfm,parens,op.size>7 && equals(sub(op,0,7),"DFM DV ")); break;
+        }
         else if (dfm && at(p,p->i,"[")) add(d,ms,expr(p,0,DFM_EXPR));
         else if (can_expr(p,p->i)) add(d,args,expr(p,35,LAYER));
         else break;
@@ -238,6 +297,7 @@ static V *generic(Parser *p,size_t a,V *left) {
 }
 static V *bracket(Parser *p,size_t a,Context ctx) {
     size_t depth=p->depth,nd=p->d->nd,limit=p->limit;
+    StatementWindow window=p->window;
     int probe=p->probe;
     Handler h,*parent=p->handler;
     Mark m=arena_mark(p->d);
@@ -247,7 +307,7 @@ static V *bracket(Parser *p,size_t a,Context ctx) {
         v=expr(p,0,ctx); p->i=nonl(p,p->i); expect(p,"]");
         p->probe=probe; p->handler=parent; return v;
     }
-    p->depth=depth; p->limit=limit; p->handler=parent; p->probe=probe; p->d->nd=nd; arena_reset(p->d,m);
+    p->depth=depth; p->limit=limit; p->window=window; p->handler=parent; p->probe=probe; p->d->nd=nd; arena_reset(p->d,m);
     size_t k=a+1,nest=1;
     while (k<p->limit && nest) {
         if (at(p,k,"[")) nest++; else if (at(p,k,"]")) nest--;
@@ -271,6 +331,32 @@ static V *func(Parser *p,Str id,size_t a,Context ctx) {
     }
     return n;
 }
+static int simple_layer(const Parser *p,size_t i) {
+    return i<p->limit && p->t[i].tag==T_ID && !has(p,i,PREFIX_FLAGS) &&
+           !at(p,i,"STAMP") && !at(p,i,"CMACRO") && !at(p,i,"FMACRO");
+}
+static V *nested_booleans(Parser *p,size_t a) {
+    size_t i=a,groups=0,close,j;
+    V *value;
+    if (!at(p,a+3,"(") || !at(p,a+6,"(")) return NULL;
+    while (at(p,i,"(") && simple_layer(p,i+1) && (at(p,i+2,"OR") || at(p,i+2,"AND") || at(p,i+2,"XOR"))) {
+        groups++; i+=3;
+    }
+    if (!simple_layer(p,i) || groups>p->limit-i-1) return NULL;
+    for (j=1;j<=groups;j++) if (!at(p,i+j,")")) return NULL;
+    /* Explicit groups determine association. Respect the caller's nesting
+       limit but do not allocate two recursive expression frames per group. */
+    for (j=0;j<groups;j++) enter(p);
+    p->i=i+1; value=leaf(p,N_LayerRef,"name",strv(p->d,spelling(p,i)),i);
+    close=i+1;
+    while (i>a) {
+        V *left;
+        i-=3; p->i=i+2;
+        left=leaf(p,N_LayerRef,"name",strv(p->d,spelling(p,i+1)),i+1);
+        p->i=++close; value=binary(p,spelling(p,i+2),left,value,i); leave(p);
+    }
+    return value;
+}
 static V *prefix(Parser *p,Context ctx) {
     Doc *d=p->d;
     size_t a=p->i,b;
@@ -283,7 +369,10 @@ static V *prefix(Parser *p,Context ctx) {
     case T_STR: p->i++; return leaf(p,N_StringLiteral,"value",strv(d,s),a);
     case T_ID: break;
     default:
-        if (take(p,"(")) { v=expr(p,0,ctx); p->i=nonl(p,p->i); expect(p,")"); return v; }
+        if (at(p,a,"(")) {
+            v=nested_booleans(p,a); if (v) return v;
+            p->i++; v=expr(p,0,ctx); p->i=nonl(p,p->i); expect(p,")"); return v;
+        }
         if (take(p,"[")) return bracket(p,a,ctx);
         if (take(p,"$")) return leaf(p,N_LayerRef,"name",strv(d,join(d,lit("$"),name(p,0))),a);
         if (take(p,"-")||take(p,"+")||take(p,"!")||take(p,"~")) {
@@ -297,6 +386,10 @@ static V *prefix(Parser *p,Context ctx) {
         syntax(p,"Unexpected token in expression"); return NULL;
     }
     b=name_end(p,a);
+    if (b==a+1 && ctx!=MODIFIER && ctx!=DFM_EXPR && !at(p,b,"=")) {
+        size_t end=a; const ManualCommand *m=manual_at(p,a,&end);
+        if (m && m->route==M_OPERATION) return generic(p,a,NULL);
+    }
     if (b==a+1 && (at(p,a,"CMACRO")||at(p,a,"FMACRO")) && part(p,b)) return macro_invocation(p,1);
     if (b==a+1 && (at(p,a,"INTERNAL")||at(p,a,"EXTERNAL")||at(p,a,"ENCLOSURE")||at(p,a,"INTERACT")) && !can_expr(p,b))
         return leaf(p,N_LayerRef,"name",strv(d,name(p,0)),a);
@@ -324,6 +417,12 @@ static V *prefix(Parser *p,Context ctx) {
     if (ctx!=MODIFIER && edge_end(p,a)>a) {
         V *l,*r;
         p->i=edge_end(p,a); s=pack(p,a,p->i,1,0,1); l=expr(p,50,ctx); r=expr(p,50,ctx);
+        if (at(p,a,"TOUCH") && at(p,p->i,"ENDPOINT") && (at(p,nonl(p,p->i+1),"ALSO") || at(p,nonl(p,p->i+1),"ONLY"))) {
+            V *n=operation(p,s,a),*ms=get(n,"modifiers");
+            add(d,get(n,"operands"),l); add(d,get(n,"operands"),r);
+            add(d,ms,strv(d,lit("ENDPOINT"))); p->i=nonl(p,p->i+1); add(d,ms,strv(d,spelling(p,p->i++)));
+            return n;
+        }
         return binary(p,s,l,r,a);
     }
     if (ctx!=MODIFIER && b==a+1 && has(p,a,F_PREFIX_BOOLEAN_OPS)) {
@@ -422,6 +521,7 @@ V *expr(Parser *p,int rbp,Context ctx) {
         if (i>=p->limit) break;
         bp=p->t[i].word ? p->t[i].word->bp : 0;
         if (has(p,i,F_COMPARISON_SYMBOLS)) bp=5;
+        else if (ctx!=MODIFIER && ctx!=DFM_EXPR && at(p,i,"NET") && at(p,nonl(p,i+1),"INTERACT")) bp=30;
         else if (at(p,i,"=")) bp=4;
         else if (at(p,i,"?")) bp=1;
         else if (at(p,i,"^") && ctx==DFM_EXPR) bp=45;
@@ -436,6 +536,14 @@ V *expr(Parser *p,int rbp,Context ctx) {
             break;
         }
         p->i=i;
+        if (at(p,i,"NET") && at(p,nonl(p,i+1),"INTERACT")) {
+            V *n=operation(p,lit("NET INTERACT"),i);
+            p->i=nonl(p,nonl(p,i+1)+1);
+            add(d,get(n,"operands"),left);
+            if (can_expr(p,p->i)) add(d,get(n,"operands"),expr(p,bp,LAYER));
+            while (comparison(p)) add(d,get(n,"constraints"),constraint(p));
+            left=n; continue;
+        }
         if (select_kind(p,i)) { left=selection(p,i,left,select_kind(p,i)); continue; }
         if (comparison(p)) { left=constrained(p,left,start); continue; }
         op=spelling(p,p->i++);

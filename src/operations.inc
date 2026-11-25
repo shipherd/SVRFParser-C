@@ -8,6 +8,7 @@
     {{"ENC", "RECTANGLE", NULL}, "ENC RECTANGLE", "default"},
     {{"ENCLOSE", "RECTANGLE", NULL}, "ENCLOSE RECTANGLE", "default"},
     {{"EXPAND", "EDGE", NULL}, "EXPAND EDGE", "directional_geometry"},
+    {{"EXPAND", "TEXT", NULL}, "EXPAND TEXT", "expand_text"},
     {{"NET", "AREA", NULL}, "NET AREA", "default"},
     {{"NET", "INTERACT", NULL}, "NET INTERACT", "default"},
     {{"PATH", "LENGTH", NULL}, "PATH LENGTH", "default"},

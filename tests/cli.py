@@ -70,6 +70,66 @@ def check(exe):
             ds = obj("--validate", "--strict", "--no-includes", "--diagnostics", "-", data=text.encode(), status=int(invalid))
             return [d["code"] for d in ds]
 
+        def roundtrip(text):
+            result = tree(text)
+            assert tree(run("--format", "-", data=text.encode()).decode()) == result
+            return result
+
+        report, rule = roundtrip('DFM PATTERN MATCH REPORT\n"LAYER"\n"DRC"\nR { DFM SELECT BY NET A B }')
+        assert report["arguments"] == ["LAYER", "DRC"] and rule["body"][0]["op"] == "DFM SELECT BY NET"
+        assert not codes("LVS REPORT TRIVIAL PORTS YES\nLVS REPORT UNITS NO")
+        assert codes("DFM PATTERN MATCH REPORT A\nNEXT = 2", True) == ["semantic.directive.missing_argument"]
+        assert codes("LVS REPORT UNITS UNKNOWN_OPTION", True) == ["semantic.directive.invalid_value"]
+        assert tree("X = NET INTERACT A B > 1") == roundtrip("X = A NET INTERACT B > 1")
+        assert codes("LAYER A 1\nR { A NET INTERACT ABSENT > 1 }", True) == ["semantic.reference.undefined"]
+        e, = roundtrip("X = EXPAND TEXT ? MARKERS BY 2*STEP\nPRIMARY ONLY CASE SENSITIVE")
+        assert e["expression"]["operands"][0]["value"] == "?" and e["expression"]["modifiers"][0][1]["op"] == "*"
+        d, = roundtrip('DFM SPEC VIA REDUNDANCY COUNT "ABC" TARGET V CONNECTIVITY [ A _TARGET1_ ] [ _TARGET2_ B ] END CONNECTIVITY')
+        assert d["variant"] == "REDUNDANCY COUNT" and d["body"][-1]["keywords"] == ["END", "CONNECTIVITY"]
+        block, = roundtrip('R {\nX = DFM COPY A\nB\n(C AND D)\n(ANGLE E == 0) NOT TOUCH EDGE F\nDFM RDB X "out.rdb"\n}')
+        assignment, edge, rdb = block["body"]
+        assert len(assignment["expression"]["operands"]) == 3 and edge["op"] == "NOT TOUCH EDGE" and rdb["op"] == "DFM RDB"
+        assign, = roundtrip('X = DFM DP MASK0 A (OPPOSITE 0) B (ANCHOR "a b")')
+        assert [v.get("name", v.get("text")) for v in assign["expression"]["operands"]] == ["A", "(OPPOSITE 0)", "B", '(ANCHOR "a b")']
+        block, = roundtrip('R {\nNET AREA RATIO A B > 1 ACCUMULATE M\n#IFDEF F\nEXTRA\n#ENDIF\n'
+                           '[ AREA(A) ] RDB "a b.rdb"\n#IFNDEF H\nTAIL\n#ENDIF\nLAST BY LAYER\n'
+                           '#IFDEF OTHER\nCOPY C\n#ENDIF\n}')
+        ratio, other = block["body"]
+        assert ratio["modifiers"][-4]["then_body"][0]["text"] == "EXTRA"
+        assert ratio["modifiers"][-3]["text"] == '[ AREA(A) ] RDB "a b.rdb"'
+        assert ratio["modifiers"][-1]["text"] == "LAST BY LAYER" and other["then_body"][0]["op"] == "COPY"
+        device_macro = "DMACRO P {\n<A> <B> [PROPERTY V\n#IFDEF F\n, W\n#ENDIF\nHIDDEN PROPERTY X,Y\n#DECRYPT\nopaque\n#ENDCRYPT\n"
+        macro, = roundtrip(device_macro + "]\n}")
+        aux, prop = macro["body"]
+        assert aux["layers"] == ["A", "B"] and prop["properties"] == ["V"]
+        assert prop["body"][0]["then_body"][0]["properties"] == ["W"] and prop["body"][1]["properties"] == ["X", "Y"]
+        damaged = (device_macro + "}\nLAYER NEXT 1").encode()
+        macro, following = obj("--ast", "-", data=damaged)["statements"]
+        assert macro["body"][1]["body"][-1]["parse_status"] == "opaque" and following["name"] == "NEXT"
+        assert [d["code"] for d in obj("--strict", "--diagnostics", "-", data=damaged, status=1)] == ["parser.property.unterminated"]
+
+        literal = "#!tvf\r\n# comment\r\n::tvf::VERBATIM {LAYER A 1}; tvf::VERBATIM {\r\nR { COPY A }\r\n}\r\n"
+        (home / "literal").write_bytes(literal.encode())
+        script, = obj("--strict", "literal")["statements"]
+        assert (script["parse_status"], script["content"], [v["name"] for v in script["body"]]) == ("literal", literal, ["A", "R"])
+        run("--format", "--output", "literal.printed", "literal")
+        assert (home / "literal.printed").read_bytes() == literal.encode()
+        assert codes(literal) == []
+        for tail, code in (("set x 1\ntvf::VERBATIM {LAYER B 2}", "parser.tvf.opaque_tcl"),
+                           ("tvf::VERBATIM {LAYER B 2} extra", "parser.tvf.opaque_tcl"),
+                           ("tvf::VERBATIM {\n// {\n}", "parser.tvf.unterminated_verbatim")):
+            src = (literal + tail).encode()
+            (home / "mixed").write_bytes(src)
+            script, = obj("--ast", "mixed")["statements"]
+            assert script["parse_status"] == "partial" and len(script["body"]) == 2
+            diag, = obj("--strict", "--diagnostics", "mixed", status=1)
+            assert (diag["code"], diag["start_offset"], diag["end_offset"]) == (code, len(literal), len(literal)+1)
+        (home / "literal_fragment").write_text("LAYER REAL 1\n", encoding="utf8")
+        (home / "wrapped").write_text("#!tvf\n#INCLUDE missing_before\ntvf::VERBATIM {\nINCLUDE literal_fragment\n}\n"
+                                      "set x {\nINCLUDE missing_after\n}\n", encoding="utf8")
+        diags = obj("--validate", "--diagnostics", "wrapped", status=1)
+        assert sorted(d["code"] for d in diags) == ["parser.tvf.opaque_tcl", "semantic.tvf.incomplete"]
+
         maps = tree("LAYER MAP >=6 <=8 DATATYPE <4 92\nLAYER MAP 5 TEXTTYPE 2 90 7")
         assert [c["op"] for c in maps[0]["gds_num"]] == [">=", "<="]
         assert (maps[1]["internal_num"], maps[1]["target_texttype"]) == (90, 7)
@@ -111,6 +171,46 @@ def check(exe):
         assert len(edge["operands"]) == 1 and edge["operands"][0]["op"] == "NOT TOUCH EDGE"
         grow = tree(geom + "RESULT = GROW TOP BY GAP (INTERACT MET (OR MET LABELS))")[-1]["expression"]
         assert grow["operands"][0]["op"] == "INTERACT" and len(grow["operands"][0]["operands"]) == 2
+        for op, direction in (("GROW", "TOP"), ("SHRINK", "BOTTOM"), ("EXPAND EDGE", "OUTSIDE")):
+            src = f"OUT = {op} {direction} BY 2\n  (A OR B)\nLAYER NEXT 4"
+            out, following = tree(src)
+            operation = out["expression"]
+            arg, = operation["operands"]
+            assert (operation["op"], arg["op"], arg["left"]["name"], arg["right"]["name"]) == (op, "OR", "A", "B")
+            assert operation["modifiers"][0] == direction and operation["modifiers"][1][1]["value"] == 2
+            assert following["name"] == "NEXT"
+            assert tree(run("--format", "-", data=src.encode()).decode()) == [out, following]
+        check_rule, following = tree("CHECK_W {\nGROW A TOP BY 2\n(B OR C)\n}\nLAYER NEXT 4")
+        first, second = check_rule["body"]
+        assert (first["op"], first["operands"][0]["name"], second["op"], following["name"]) == ("GROW", "A", "OR", "NEXT")
+        for op in ("CONNECT", "SCONNECT"):
+            src = (op + ' M1 "wire B" MASK "BY" "TVF" "INCLUDE" LIB::M2\n  BY "LAYER"'
+                   + (' LINK "rail A" ABUT ALSO' if op == "SCONNECT" else '') + "\nLAYER NEXT 4")
+            connect, following = tree(src)
+            assert connect["layers"] == ["M1", "wire B", "MASK", "BY", "TVF", "INCLUDE", "LIB::M2"]
+            assert (connect["via_layer"], following["name"]) == ("LAYER", "NEXT")
+            assert connect["link_name"] == ("rail A" if op == "SCONNECT" else None)
+            assert connect["abut_also"] == (op == "SCONNECT")
+            assert tree(run("--format", "-", data=src.encode()).decode()) == [connect, following]
+        conn, after = tree('SCONNECT A "wire B"\n BY\n "via A"\n LINK\n "Net" ABUT\n ALSO\nLAYER NEXT 4')
+        assert (conn["layers"], conn["via_layer"], conn["link_name"], conn["abut_also"], after["name"]) == (
+            ["A", "wire B"], "via A", "Net", True, "NEXT")
+        out, after = tree("OUT = EXPAND EDGE OUT BY FACTOR\n2\n (A OR B)\n CORNER\n FILL\nLAYER NEXT 4")
+        op = out["expression"]
+        assert (op["operands"][0]["op"], op["modifiers"][1][0], op["modifiers"][-1], after["name"]) == (
+            "OR", "BY FACTOR", "CORNER FILL", "NEXT")
+        for stem in ("CONNECT A B\n BY", "SCONNECT A B ABUT", "OUT = GROW TOP BY",
+                     "OUT = GROW TOP BY 1\n (A OR B)\n BOTTOM BY",
+                     "OUT = EXPAND EDGE OUT BY 2\n (A OR B)\n EXTEND BY FACTOR"):
+            raw = (stem + "\nLAYER NEXT 4").encode()
+            error, after = obj("--ast", "-", data=raw)["statements"]
+            assert error["type"] == "ErrorNode" and "NEXT" not in error["skipped_text"] and after["name"] == "NEXT"
+            assert [d["code"] for d in obj("--strict", "--diagnostics", "-", data=raw, status=1)] == ["parser.parse_error"]
+        out, rule, after = tree("OUT = GROW TOP BY 2\nCHECK_X { COPY B }\nLAYER NEXT 4")
+        assert (out["expression"]["operands"], rule["name"], after["name"]) == ([], "CHECK_X", "NEXT")
+        branch, after = tree("#IFDEF TEST\nOUT = GROW TOP BY 2\n#ELSE\nOUT = COPY A\n#ENDIF\nLAYER NEXT 4")
+        assert branch["then_body"][0]["expression"]["operands"] == [] and after["name"] == "NEXT"
+        assert branch["else_body"][0]["expression"]["op"] == "COPY"
         counted = tree(base + "RESULT = (MET WITH EDGE == 1 LABELS) NOT WITH EDGE MET")[-1]["expression"]
         assert counted["op"] == "NOT WITH EDGE" and counted["left"]["expr"]["right"]["name"] == "LABELS"
         layers = [f"WIRE{i}" for i in range(33)]

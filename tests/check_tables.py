@@ -7,6 +7,29 @@ from pathlib import Path
 
 def tables(source):
     sys.path.insert(0, str(source.resolve()))
+    from svrf_parser.command_dictionary import COMMANDS
+    trie = {}
+    for name, command in COMMANDS.items():
+        branch = trie
+        for word in name.split():
+            branch = branch.setdefault(word, {})
+        branch[None] = command
+    pending = [("", trie)]
+    rows = []
+    for word, branch in pending:
+        first = len(pending)
+        children = sorted(k for k in branch if k is not None)
+        pending.extend((k, branch[k]) for k in children)
+        cmd = branch.get(None)
+        name = json.dumps(cmd.name) if cmd else "NULL"
+        forms = json.dumps(";".join(" ".join(f) for f in cmd.forms)) if cmd and cmd.forms is not None else "NULL"
+        route = "M_" + cmd.route.upper() if cmd and cmd.route else "M_NONE"
+        rows.append(f'    {{"{word}", {first}, {len(children)}, {name}, {forms}, {route}, {cmd.min_args if cmd else 0}}},')
+    yield "dictionary.inc", rows
+    from svrf_parser.dfm_defaults import PATTERNS
+    yield "defaults.inc", [
+        f'    {{"{target}", {len(pattern.split())}, {{{", ".join(map(json.dumps, pattern.split()))}}}}},'
+        for target, patterns in PATTERNS.items() for pattern in patterns]
     from svrf_parser.dfm_spec_parser import _CLAUSE_HEADS, _MAT_HEADS, _MIN_ARGUMENTS, _VARIANTS
     from svrf_parser.operation_expression_handlers import _CELL_MODIFIERS, _TEXT_MODIFIERS
     from svrf_parser.perc_parser import _CLAUSE_WORDS

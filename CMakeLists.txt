@@ -22,7 +22,7 @@ endif()
 add_library(svrfparser STATIC
     src/api.c src/cursor.c src/domain.c src/expression.c src/json.c
     src/lexer.c src/model.c src/parser.c src/printer.c src/include.c src/validation.c
-    src/directives.c src/manifest.c src/policy.c src/profile.c)
+    src/directives.c src/dictionary.c src/manifest.c src/policy.c src/profile.c)
 target_include_directories(svrfparser PUBLIC include)
 add_executable(svrfparse cli/main.c)
 target_link_libraries(svrfparse PRIVATE svrfparser)

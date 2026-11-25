@@ -148,7 +148,7 @@ static void collect(Check *c,V *root) {
         Task t=c->queue[--c->n]; V *v=t.n; SymbolKind k;
         if (v->type==SVRF_ARRAY) { children(c,t); continue; }
         if (is_if(v)) { branch(c,t); continue; }
-        if (is_node(v,N_Program)||is_node(v,N_EncryptedBlock)||is_node(v,N_IfExpr)) { children(c,t); continue; }
+        if (is_node(v,N_Program)||is_node(v,N_EncryptedBlock)||is_node(v,N_TvfScript)||is_node(v,N_IfExpr)) { children(c,t); continue; }
         if (is_node(v,N_PropertyBlock)) { scoped(c,get(v,"body"),t,1); continue; }
         if (is_node(v,N_Directive) && head(v,"#UNDEFINE")) {
             undefine(c,svrf_text(ITEM(get(v,"arguments"),0)),t.scope,t.guard); continue;
@@ -406,8 +406,8 @@ static void opcheck(Check *c,Task t) {
         if (svrf_count(cs)<ct->cs) error(c,v,"semantic.drc.missing_constraint","Operation requires a constraint");
         if (svrf_count(ms)<ct->ms) error(c,v,equals(op,"DEVICE LAYER") ? "semantic.device_layer.missing_modifier" : "semantic.drc.missing_modifier","Operation requires a modifier");
     }
-    if (equals(op,"MAGNIFY")||equals(op,"DEANGLE")||equals(op,"SNAP")) {
-        int magnify=equals(op,"MAGNIFY");
+    if (equals(op,"MAGNIFY")||equals(op,"EXPAND TEXT")||equals(op,"DEANGLE")||equals(op,"SNAP")) {
+        int magnify=equals(op,"MAGNIFY")||equals(op,"EXPAND TEXT");
         size_t last=magnify ? (svrf_count(ms) ? 1u : 0u) : n;
         for (i=magnify ? 0 : 1;i<last;i++) {
             V *arg=magnify ? ITEM(ITEM(ms,0),1) : ITEM(args,i); double x;
@@ -422,7 +422,7 @@ static void opcheck(Check *c,Task t) {
         }
         if (i==svrf_count(ms)) error(c,v,"semantic.drc.missing_modifier","DFM DV ANALYZE requires RDB and a filename");
     }
-    if (equals(op,"DFM PROPERTY")||equals(op,"DFM PROPERTY NET")) {
+    if (equals(op,"DFM PROPERTY")||(op.size>13 && equals(sub(op,0,13),"DFM PROPERTY "))) {
         size_t base=c->n;
         t.scope=scope(c,t.scope,v);
         queue(c,ms,t.scope,t.guard,R_GENERIC); queue(c,cs,t.scope,t.guard,R_GENERIC);
@@ -473,6 +473,7 @@ static int known_variable(void *ctx,Str id) {
 static void directive_check(Check *c,Task t) {
     V *v=t.n;
     V *keys=get(v,"keywords"),*args=get(v,"arguments"); size_t i,n=svrf_count(args);
+    size_t before=c->d->nd;
     Str name=lit("");
     for (i=0;i<svrf_count(keys);i++) { if (i) name=join(c->d,name,lit(" ")); name=join(c->d,name,svrf_text(ITEM(keys,i))); }
     for (i=0;i<sizeof(directive_counts)/sizeof(*directive_counts);i++) if (equals(name,directive_counts[i].name)) {
@@ -523,6 +524,7 @@ static void directive_check(Check *c,Task t) {
             (equals(name,"#USING REGEXP")&&n==1&&equals(value,"GROUP"))))
             error(c,v,"semantic.preprocessor.using_arguments","Invalid #USING option");
     }
+    if (c->d->nd==before) manual_validate(c->d,v);
 }
 static void check_node(Check *c,Task t) {
     V *v=t.n,*args;
@@ -531,6 +533,9 @@ static void check_node(Check *c,Task t) {
     if (v->type==SVRF_ARRAY) { children(c,t); return; }
     switch (((Node *)v)->kind) {
     case N_EncryptedBlock: if (equals(TXT(v,"parse_status"),"opaque")) record_opaque(c->d,v);
+        children(c,t); break;
+    case N_TvfScript:
+        if (!equals(TXT(v,"parse_status"),"literal")) error(c,v,"semantic.tvf.incomplete","Cannot validate unevaluated TVF commands");
         children(c,t); break;
     case N_Program: case N_PercLoad: case N_BracketExpr: children(c,t); break;
     case N_ErrorNode: note(c,v,"semantic.error_node",TXT(v,"message"),1); break;
@@ -703,6 +708,15 @@ static void check_node(Check *c,Task t) {
     default: children(c,t); break;
     }
 }
+static int svrf_construct(const V *v) {
+    Kind k=((const Node *)v)->kind;
+    if (k==N_TvfScript) {
+        const V *body=svrf_field(v,"body");
+        size_t i;
+        for (i=0;i<svrf_count(body);i++) if (svrf_construct(svrf_at(body,i))) return 1;
+    }
+    return k>=N_Define && k<=N_TraceProperty && k!=N_PercGroup && k!=N_PropertyBlock;
+}
 void validate_tree(Doc *d) {
     Check c={0}; V *stmts=get(d->root,"statements"); size_t i,total=svrf_count(stmts),svrf=0;
     c.d=d; collect(&c,d->root);
@@ -710,8 +724,7 @@ void validate_tree(Doc *d) {
     while (c.n) check_node(&c,c.queue[--c.n]);
     cycles(&c);
     for (i=0;i<total;i++) {
-        Kind k=((Node *)ITEM(stmts,i))->kind;
-        if (k>=N_Define && k<=N_TraceProperty && k!=N_PercGroup && k!=N_PropertyBlock) svrf++;
+        if (svrf_construct(ITEM(stmts,i))) svrf++;
     }
     if (!total) error(&c,d->root,"validation.no_statements","Parsed file contains no statements");
     else if (!svrf) error(&c,d->root,"validation.no_svrf_constructs","No recognizable SVRF statements");

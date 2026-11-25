@@ -48,10 +48,13 @@ struct svrf_result {
 };
 typedef struct { const char *text; uint64_t flags; int bp; } Word;
 #include "flags.inc"
-typedef enum { T_END, T_NL, T_ID, T_NUM, T_STR, T_SYM, T_PP, T_AT, T_PAYLOAD, T_TVF, T_BAD } Tag;
+typedef enum { T_END, T_NL, T_ID, T_NUM, T_STR, T_SYM, T_PP, T_AT, T_PAYLOAD, T_TVF, T_BAD,
+               T_TVF_HEADER, T_TVF_TCL, T_TVF_UNCLOSED } Tag;
 typedef struct { Pos a, b; const Word *word; Tag tag; } Token;
 typedef struct Handler { jmp_buf jump; } Handler;
 typedef struct MacroArity { struct MacroArity *next; Str name; size_t count; } MacroArity;
+typedef enum { TOP, RULE, MACRO, PROPERTY, DFM_FILL, DFM_MAT, PERC, RATIO_CLAUSE } Mode;
+typedef struct { size_t end, ceiling, claimed; Mode mode; int expression; } StatementWindow;
 typedef struct {
     Doc *d;
     Token *t;
@@ -59,8 +62,8 @@ typedef struct {
     int probe;
     Handler *handler;
     MacroArity *arities;
+    StatementWindow window;
 } Parser;
-typedef enum { TOP, RULE, MACRO, PROPERTY, DFM_FILL, DFM_MAT, PERC } Mode;
 typedef enum { LAYER, SCALAR, MODIFIER, DFM_EXPR } Context;
 
 extern const char *const kind_names[];
@@ -125,7 +128,11 @@ const OperationSpec *operation_at(const Parser *p,size_t a,size_t *end);
 int compound_modifier_at(const Parser *p,size_t i);
 size_t rule_brace(const Parser *p,size_t i);
 size_t unit_end(const Parser *p,size_t i,Mode mode,int expression);
+void statement_lookahead(const Parser *p,Parser *look);
+void claim_token(Parser *p,const Parser *look,size_t token);
+enum { PACK_SKIPPED=3, PACK_GAPS }; /* PACK_GAPS retains token adjacency, including in filenames. */
 Str pack(Parser *p,size_t a,size_t b,int spaces,int decode,int caps);
+V *operation_clause(Parser *p,size_t a,size_t b);
 V *scalar(Parser *p);
 V *pair(Doc *d,V *a,V *b);
 V *sequence(Parser *p,Mode mode,const char *close,int branch);
@@ -147,7 +154,19 @@ int pathlike(Str s);
 int is_document(const Doc *d,Str id);
 typedef int (*SvrfKnownVariable)(void *ctx,Str name);
 void directive_values(Doc *d,V *node,Str key,SvrfKnownVariable known,void *ctx);
+typedef enum { M_NONE,M_OPERATION,M_STATEMENT,M_CLOSED } ManualRoute;
+typedef struct {
+    const char *word; size_t first,count; const char *name,*forms; ManualRoute route; unsigned min_args;
+} ManualCommand;
+const ManualCommand *manual_at(const Parser *p,size_t start,size_t *end);
+int manual_option(const ManualCommand *m,const V *args,Str next);
+int defaults_match(const V *args,Str next,int quoted,int partial);
+void manual_validate(Doc *d,V *v);
 size_t closing_crypt(const unsigned char *s,size_t i,size_t n);
+typedef enum { TVF_DONE, TVF_LITERAL, TVF_TCL, TVF_UNCLOSED } TvfPart;
+int tvf_script(Str s);
+int pathchk_option(const Parser *p,size_t i);
+TvfPart tvf_next(Str s,size_t *cursor,size_t *begin,size_t *end);
 int tvf_bounds(const unsigned char *s,size_t i,size_t n,size_t *open,size_t *end);
 #define PREFIX_FLAGS (F_GENERIC_PREFIX_OPS|F_UNARY_OPS|F_PREFIX_BOOLEAN_OPS|F_MEASUREMENT_OPS|F_EDGE_BINARY_PREFIX_OPS)
 #endif

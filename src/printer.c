@@ -1,6 +1,6 @@
 #include "internal.h"
 
-typedef enum { EMIT, OPERAND, NAME, QUOTE, ARG, LITERAL, COMMENT, DFM_MOD, MOD } Style;
+typedef enum { EMIT, OPERAND, NAME, CONNECT_NAME, QUOTE, ARG, LITERAL, COMMENT, DFM_MOD, MOD } Style;
 typedef struct { const V *v; Str s; Style style; } Action;
 typedef struct { FILE *f; Action *stack; size_t n,cap; int failed; } Print;
 static void push(Print *p,Action x) {
@@ -34,6 +34,7 @@ static int safe_name(Str s,int mixed) {
 static void quote(Print *p,Str s,Style style) {
     size_t i;
     int quoted=style==QUOTE || (style==NAME && !safe_name(s,0));
+    if (style==CONNECT_NAME) quoted=!safe_name(s,0) || lookup(s)!=NULL;
     if (style==MOD && safe_name(s,1) && !safe_name(s,0)) quoted=1;
     if (style==ARG) for (i=0;i<s.size;i++)
         if ((s.data[i]>='a'&&s.data[i]<='z') || strchr(" .\\/\t\r\n\"",s.data[i])) { quoted=1; break; }
@@ -80,6 +81,12 @@ static void expand(Print *p,Action a) {
 #define A(key,prefix,sep,style) items(p,F(key),prefix,sep,style)
     switch (((const Node *)v)->kind) {
     case N_Program: A("statements","","\n",EMIT); break;
+    case N_DeviceAuxLayers:
+        for (i=0;i<svrf_count(F("layers"));i++) {
+            put(p,i ? " <" : "<"); emit(p,svrf_at(F("layers"),i),NAME); put(p,">");
+        } break;
+    case N_PropertyDeclaration: E("keyword"); A("properties"," ",", ",NAME); break;
+    case N_OperationClause: E("text"); break;
     case N_Define: put(p,"#DEFINE "); N("name"); if (F("value")) { put(p," "); E("value"); } break;
     case N_IfDef: case N_IfDefExp:
         put(p,is_node(v,N_IfDefExp) ? "#IFDEF_EXP " : svrf_boolean(F("negated")) ? "#IFNDEF " : "#IFDEF ");
@@ -89,6 +96,7 @@ static void expand(Print *p,Action a) {
         if (svrf_count(F("else_body"))) { put(p,"\n#ELSE"); A("else_body","\n","\n",EMIT); }
         put(p,"\n#ENDIF"); break;
     case N_Include: put(p,svrf_boolean(F("preprocessor")) ? "#INCLUDE " : "INCLUDE "); emit(p,F("path"),QUOTE); break;
+    case N_TvfScript: E("content"); break;
     case N_EncryptedBlock: {
         Str text=svrf_text(F("content"));
         E("directive"); put(p,"\n"); E("content");
@@ -108,7 +116,8 @@ static void expand(Print *p,Action a) {
     case N_VariableDef: put(p,"VARIABLE "); N("name"); if (svrf_boolean(F("environment"))) put(p," ENVIRONMENT"); else A("values"," "," ",EMIT); break;
     case N_DfmSpec:
         put(p,"DFM SPEC "); E("kind"); if (svrf_text(F("variant")).size) { put(p," "); E("variant"); }
-        put(p," "); N("name"); A("arguments"," "," ",EMIT); A("body","\n","\n",EMIT); break;
+        put(p," "); emit(p,F("name"),equals(svrf_text(F("variant")),"REDUNDANCY COUNT") ? QUOTE : NAME);
+        A("arguments"," "," ",EMIT); A("body","\n","\n",EMIT); break;
     case N_LocalSvrf:
         put(p,"DFM SPEC SVRF "); N("name"); put(p," (");
         for (i=0;i<svrf_count(F("inputs"));i++) {
@@ -143,8 +152,12 @@ static void expand(Print *p,Action a) {
         for (i=0;i<svrf_count(F("arguments"));i++) {
             const V *arg=svrf_at(F("arguments"),i);
             put(p,is_node(arg,N_Include) ? "\n" : " ");
+            if (svrf_typeof(arg)==SVRF_STRING && !((const Atom *)arg)->quoted) {
+                Str val=svrf_text(arg);
+                if (val.size>=2 && val.data[0]=='[' && val.data[val.size-1]==']') { emit(p,arg,EMIT); continue; }
+            }
             if (svrf_typeof(arg)==SVRF_NODE && !is_node(arg,N_Include) && !is_node(arg,N_UnaryOp) &&
-                !is_node(arg,N_StringLiteral) && !is_node(arg,N_PercGroup)) {
+                !is_node(arg,N_StringLiteral) && !is_node(arg,N_PercGroup) && !is_node(arg,N_OperationClause)) {
                 put(p,"("); emit(p,arg,EMIT); put(p,")");
             } else emit(p,arg,equals(svrf_text(svrf_at(F("keywords"),0)),"#PRAGMA") ? QUOTE : ARG);
         }
@@ -156,8 +169,8 @@ static void expand(Print *p,Action a) {
         for (i=0;i<svrf_count(F("comments"));i++) { put(p,"\n  @ "); items(p,svrf_at(F("comments"),i),"","",COMMENT); }
         body(p,F("body"),"}"); break;
     case N_Connect:
-        put(p,svrf_boolean(F("soft")) ? "SCONNECT" : "CONNECT"); A("layers"," "," ",NAME);
-        if (F("via_layer")) { put(p," BY "); N("via_layer"); }
+        put(p,svrf_boolean(F("soft")) ? "SCONNECT" : "CONNECT"); A("layers"," "," ",CONNECT_NAME);
+        if (F("via_layer")) { put(p," BY "); emit(p,F("via_layer"),CONNECT_NAME); }
         if (F("link_name")) { put(p," LINK "); emit(p,F("link_name"),QUOTE); }
         if (svrf_boolean(F("abut_also"))) put(p," ABUT ALSO");
         break;
@@ -252,7 +265,11 @@ static void expand(Print *p,Action a) {
             for (i=1;i<svrf_count(args);i++) { put(p," "); emit(p,svrf_at(args,i),OPERAND); }
         } else { E("op"); A("operands"," "," ",OPERAND); }
         A("constraints"," "," ",EMIT);
-        A("modifiers"," "," ",equals(op,"DFM PROPERTY")||equals(op,"DFM PROPERTY NET") ? DFM_MOD : MOD);
+        for (i=0;i<svrf_count(F("modifiers"));i++) {
+            const V *m=svrf_at(F("modifiers"),i);
+            put(p,is_node(m,N_IfDef)||is_node(m,N_IfDefExp)||is_node(m,N_OperationClause) ? "\n" : " ");
+            emit(p,m,equals(op,"DFM PROPERTY")||(op.size>13 && equals(sub(op,0,13),"DFM PROPERTY ")) ? DFM_MOD : MOD);
+        }
         break;
     }
     case N_IfExpr:

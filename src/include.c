@@ -10,8 +10,8 @@ typedef struct Frame {
     struct Frame *parent;
     Source *source;
     Str *stack;
-    size_t depth,scan,cursor;
-    int block,commented,embedded,quote;
+    size_t depth,scan,cursor,tvf_cursor,literal_end;
+    int block,commented,embedded,quote,tvf;
 } Frame;
 typedef struct { size_t out,len,start; Frame *frame; int synthetic; } Fragment;
 struct Sources { Fragment *map; size_t n,cap; Source *files; };
@@ -146,6 +146,7 @@ static void append(Expand *x,Frame *f,size_t start,size_t end,int synthetic) {
 static Frame *frame(Expand *x,Frame *parent,Source *s,int commented) {
     Frame *f=alloc_mem(x->d,sizeof(*f));
     memset(f,0,sizeof(*f)); f->parent=parent; f->source=s; f->commented=commented;
+    f->tvf=tvf_script(s->text);
     if (parent) {
         f->depth=parent->depth+1;
         f->stack=alloc_array(x->d,f->depth,sizeof(Str));
@@ -355,6 +356,16 @@ void expand_source(Doc *d,const svrf_validation_options *opts) {
             append(&x,f,f->cursor,a,0);
             if (f->parent && (!a || !nl(s.data[a-1]))) append(&x,f,a,a,1);
             f=f->parent; continue;
+        }
+        if (f->tvf) {
+            if (a>=f->literal_end) {
+                if (tvf_next(s,&f->tvf_cursor,&a,&f->literal_end)!=TVF_LITERAL) {
+                    f->scan=s.size; continue;
+                }
+                f->scan=a;
+                if (a==f->literal_end) continue;
+            }
+            s.size=f->literal_end;
         }
         b=endline(s,a); f->scan=after_nl(s,b); h=j=indent(s,a,b); head=headword(s,&j,b);
         if (!f->quote && (j==b || s.data[j]!=':') && (ci(head,"INCLUDE")||ci(head,"#INCLUDE")) && (!f->block || !opts->ignore_commented_includes) &&

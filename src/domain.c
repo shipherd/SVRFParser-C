@@ -128,6 +128,88 @@ V *domain_header(Parser *p,int perc) {
     }
     field(n,"body",sequence(p,perc ? PERC : DFM_FILL,NULL,1)); return n;
 }
+static V *via_clause(Parser *p,V *body,const char *a,const char *b,const char *c) {
+    const char *words[]={a,b,c};
+    Doc *d=p->d; size_t begin=nonl(p,p->i),k;
+    V *v=node(d,N_DfmClause,range(p,begin,begin)),*keys=array_field(d,v,"keywords");
+    for (k=0;k<3 && words[k];k++) {
+        p->i=nonl(p,p->i); expect(p,words[k]); add(d,keys,strv(d,lit(words[k])));
+    }
+    ((Node *)v)->span=range(p,begin,p->i);
+    array_field(d,v,"arguments"); add(d,body,v); return v;
+}
+typedef struct { size_t n,middle,mpos,by,bpos; unsigned ends; } ViaLayers;
+static ViaLayers via_layers(Parser *p) {
+    ViaLayers l={0};
+    p->i=nonl(p,p->i);
+    while (!at(p,p->i,"END") && !at(p,p->i,";") && !at(p,p->i,"]")) {
+        size_t a=p->i;
+        if (!part(p,a) || at(p,name_end(p,a),"=") || rule_brace(p,a)!=SIZE_MAX) syntax(p,"Expected a connectivity layer");
+        Str id=name(p,0);
+        if (p->t[a].tag==T_ID) {
+            if (equals(id,"_TARGET_")) { l.middle++; l.mpos=l.n; }
+            else if (equals(id,"_TARGET1_")) l.ends|=1;
+            else if (equals(id,"_TARGET2_")) l.ends|=2;
+            else if (equals(id,"BY")) { l.by++; l.bpos=l.n; }
+        }
+        l.n++; p->i=nonl(p,p->i);
+    }
+    return l;
+}
+static V *redundancy_spec(Parser *p,size_t a) {
+    Doc *d=p->d;
+    V *n=node(d,N_DfmSpec,range(p,a,p->i)),*body=array_field(d,n,"body"),*cl,*args;
+    int count; size_t b,k;
+    p->i=nonl(p,p->i+1); count=take(p,"COUNT"); p->i=nonl(p,p->i);
+    field(n,"kind",strv(d,lit("VIA"))); field(n,"variant",strv(d,lit(count ? "REDUNDANCY COUNT" : "REDUNDANCY")));
+    if (count && (p->i>=p->limit || p->t[p->i].tag!=T_STR)) syntax(p,"Expected a quoted specification name");
+    field(n,"name",strv(d,name(p,0))); array_field(d,n,"arguments");
+    if (count) {
+        k=nonl(p,p->i); cl=via_clause(p,body,"TARGET",NULL,NULL);
+        b=p->i=nonl(p,p->i); name(p,0); add(d,get(cl,"arguments"),operation_clause(p,b,p->i));
+        ((Node *)cl)->span=range(p,k,p->i);
+    }
+    k=nonl(p,p->i); cl=via_clause(p,body,"CONNECTIVITY",NULL,NULL); args=get(cl,"arguments"); p->i=nonl(p,p->i);
+    if (count) {
+        b=p->i;
+        if (at(p,b,"[")) {
+            unsigned ends=0;
+            while (take(p,"[")) {
+                ViaLayers l=via_layers(p);
+                if (l.n<2 || l.middle || (l.by && (l.by!=1 || l.bpos!=l.n-2 || l.bpos<2)))
+                    syntax(p,"Invalid bracketed connectivity definition");
+                ends|=l.ends; expect(p,"]"); p->i=nonl(p,p->i);
+            }
+            if (ends!=3) syntax(p,"Expected both connectivity target markers");
+        } else {
+            ViaLayers l=via_layers(p);
+            if (l.n<3 || !(l.n%2) || l.middle!=1 || !(l.mpos%2) || l.ends || l.by) syntax(p,"Invalid target connectivity stack");
+        }
+        take(p,";"); add(d,args,operation_clause(p,b,p->i));
+    } else {
+        while (!at(p,p->i,"END")) {
+            b=p->i;
+            if (via_layers(p).n<2) syntax(p,"A connectivity definition requires at least two layers");
+            if (at(p,p->i,";") && p->t[p->i-1].tag!=T_NL && p->t[p->i-1].b.byte==p->t[p->i].a.byte)
+                syntax(p,"Separate the connectivity semicolon from the last layer");
+            expect(p,";"); add(d,args,operation_clause(p,b,p->i)); p->i=nonl(p,p->i);
+        }
+        if (!svrf_count(args)) syntax(p,"Expected a connectivity definition");
+    }
+    ((Node *)cl)->span=range(p,k,p->i); via_clause(p,body,"END","CONNECTIVITY",NULL);
+    k=nonl(p,p->i);
+    if (!count && at(p,k,"TREAT") && !at(p,name_end(p,k),"=") && rule_brace(p,k)==SIZE_MAX) {
+        cl=via_clause(p,body,"TREAT","AS","REDUNDANT"); args=get(cl,"arguments"); p->i=nonl(p,p->i);
+        while (!at(p,p->i,"END")) {
+            b=p->i; name(p,0); p->i=nonl(p,p->i); expect(p,"WITH"); p->i=nonl(p,p->i);
+            if (!take(p,"AREA") && !take(p,"ASPECT")) syntax(p,"Expected AREA or ASPECT");
+            p->i=nonl(p,p->i); expect(p,">"); expr(p,35,SCALAR); p->i=nonl(p,p->i); expect(p,";");
+            add(d,args,operation_clause(p,b,p->i)); p->i=nonl(p,p->i);
+        }
+        ((Node *)cl)->span=range(p,k,p->i); via_clause(p,body,"END",NULL,NULL);
+    }
+    return n;
+}
 static V *via_spec(Parser *p,size_t a) {
     static const char *const keys[]={"VIASHAPE","ENC1","ENC2"};
     Doc *d=p->d; size_t i,j;
@@ -184,7 +266,8 @@ static void local_body(Parser *p,V *n) {
 V *named_dfm_spec(Parser *p) {
     size_t a=p->i,j;
     Doc *d=p->d; V *n,*inputs,*outputs,*vars;
-    p->i+=3; if (at(p,a+2,"VIA")) return via_spec(p,a);
+    j=nonl(p,nonl(p,a+1)+1); p->i=nonl(p,j+1);
+    if (at(p,j,"VIA")) return at(p,p->i,"REDUNDANCY") ? redundancy_spec(p,a) : via_spec(p,a);
     n=node(d,N_LocalSvrf,range(p,a,p->i)); field(n,"name",strv(d,name(p,0)));
     inputs=array_field(d,n,"inputs"); outputs=array_field(d,n,"outputs"); vars=array_field(d,n,"variables");
     p->i=nonl(p,p->i); expect(p,"("); p->i=nonl(p,p->i);

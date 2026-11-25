@@ -143,11 +143,47 @@ static size_t number_end(const unsigned char *s,size_t i,size_t n) {
     if (j>i && suffix_ok(s,j,n)) return j;
     return j>i+1 ? j-1 : i;
 }
-Temp *lex(Doc *d,Pos pos,size_t n,int recover,Token **out,size_t *count,size_t *bad) {
-    Tokens v={d,temp_new(d),0,0};
+int tvf_script(Str s) {
+    return s.size>=5 && !icmp(sub(s,0,5),"#!TVF") &&
+           (s.size==5 || (s.data[5] && strchr(" \t\r\n",s.data[5])));
+}
+/* Only literal commands at a known Tcl command boundary may contribute SVRF. */
+TvfPart tvf_next(Str s,size_t *cursor,size_t *begin,size_t *end) {
+    size_t i=*cursor,j,depth;
+    const char *p=s.data;
+    for (;;) {
+        while (i<s.size && p[i] && strchr(" \t\r\n;",p[i])) i++;
+        *begin=i;
+        if (i==s.size) return TVF_DONE;
+        if (p[i]!='#') break;
+        while (i<s.size && !newline((unsigned char)p[i])) i++;
+        if (p[i-1]=='\\') return TVF_TCL;
+    }
+    if (s.size-i>=2 && p[i]==':' && p[i+1]==':') i+=2;
+    if (s.size-i<14 || memcmp(p+i,"tvf::VERBATIM",13)) return TVF_TCL;
+    i+=13;
+    if (p[i]!=' ' && p[i]!='\t') return TVF_TCL;
+    while (i<s.size && (p[i]==' ' || p[i]=='\t')) i++;
+    if (i==s.size || p[i++]!='{') return TVF_TCL;
+    j=i; depth=1;
+    while (i<s.size && depth) {
+        char ch=p[i++];
+        if (ch=='\\' && i<s.size) {
+            if (newline((unsigned char)p[i])) return TVF_TCL;
+            i++;
+        } else if (ch=='{') depth++;
+        else if (ch=='}') depth--;
+    }
+    if (depth) return TVF_UNCLOSED;
+    *end=i-1;
+    while (i<s.size && (p[i]==' ' || p[i]=='\t')) i++;
+    if (i<s.size && p[i]!=';' && !newline((unsigned char)p[i])) return TVF_TCL;
+    *begin=j; *cursor=i; return TVF_LITERAL;
+}
+static Pos lex_range(Tokens *v,Pos pos,size_t n,int recover,size_t *bad) {
+    Doc *d=v->d;
     size_t tvf_open=SIZE_MAX,tvf_end=SIZE_MAX;
     const unsigned char *s=(const unsigned char *)d->src;
-    *bad=0;
     while (pos.byte<n) {
         size_t i=pos.byte,j=i+1,k;
         unsigned char c=s[i];
@@ -193,7 +229,7 @@ Temp *lex(Doc *d,Pos pos,size_t n,int recover,Token **out,size_t *count,size_t *
         else if (c>=128) { int valid; j=i+utf8_width(s+i,n-i,&valid); }
         if (tag==T_ID || tag==T_SYM) word=lookup((Str){d->src+i,j-i});
         advance_position(s,&pos,j);
-        emit(&v,a,pos,tag,word);
+        emit(v,a,pos,tag,word);
         if (tag==T_BAD) {
             (*bad)++;
             if (!recover) {
@@ -209,10 +245,37 @@ Temp *lex(Doc *d,Pos pos,size_t n,int recover,Token **out,size_t *count,size_t *
                 if (s[--body]=='\n' && body>pos.byte && s[body-1]=='\r') body--;
             }
             a=pos;
-            if (pos.byte<body) { advance_position(s,&pos,body); emit(&v,a,pos,T_PAYLOAD,NULL); }
+            if (pos.byte<body) { advance_position(s,&pos,body); emit(v,a,pos,T_PAYLOAD,NULL); }
             advance_position(s,&pos,end);
         }
     }
+    return pos;
+}
+Temp *lex(Doc *d,Pos pos,size_t n,int recover,Token **out,size_t *count,size_t *bad) {
+    Tokens v={d,temp_new(d),0,0};
+    const unsigned char *s=(const unsigned char *)d->src;
+    Str input={d->src,n};
+    *bad=0;
+    if (!pos.byte && !recover && tvf_script(input)) {
+        size_t cursor=0,begin,end;
+        TvfPart kind;
+        Pos header=pos;
+        advance_position(s,&pos,5); emit(&v,header,pos,T_TVF_HEADER,NULL);
+        while ((kind=tvf_next(input,&cursor,&begin,&end))==TVF_LITERAL) {
+            advance_position(s,&pos,begin);
+            pos=lex_range(&v,pos,end,0,bad); emit(&v,pos,pos,T_NL,NULL);
+        }
+        if (kind!=TVF_DONE) {
+            Pos first;
+            advance_position(s,&pos,begin); first=pos;
+            /* A one-character diagnostic, with character rather than byte columns. */
+            if (s[begin]>=128) { int valid; begin+=utf8_width(s+begin,n-begin,&valid); }
+            else begin++;
+            advance_position(s,&pos,begin);
+            emit(&v,first,pos,kind==TVF_TCL ? T_TVF_TCL : T_TVF_UNCLOSED,NULL);
+        }
+        advance_position(s,&pos,n);
+    } else pos=lex_range(&v,pos,n,recover,bad);
     emit(&v,pos,pos,T_END,NULL);
     *out=v.mem->data; *count=v.n;
     return v.mem;

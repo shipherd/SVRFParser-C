@@ -40,8 +40,9 @@ size_t name_end(const Parser *p,size_t i) {
     return i+1;
 }
 Str pack(Parser *p,size_t a,size_t b,int spaces,int decode,int caps) {
-    size_t i,n=0,count=0,len;
+    size_t i,n=0,count=0,len,previous=0;
     char *buf;
+    if (spaces==PACK_SKIPPED) while (b>a && p->t[b-1].tag==T_NL) b--;
     if (a==b) return lit("");
     if (b==a+1 && p->t[a].tag!=T_NL) {
         Str s=raw(p,a);
@@ -53,19 +54,24 @@ Str pack(Parser *p,size_t a,size_t b,int spaces,int decode,int caps) {
     buf=alloc_mem(p->d,len+(b-a));
     for (i=a;i<b;i++) {
         Str s=raw(p,i);
-        if (p->t[i].tag==T_NL) { if (spaces!=2) continue; s=lit("\n"); }
-        if (p->t[i].tag==T_AT) {
+        if (p->t[i].tag==T_NL && spaces!=PACK_SKIPPED) { if (spaces!=2) continue; s=lit("\n"); }
+        if (p->t[i].tag==T_AT && spaces!=PACK_SKIPPED) {
             size_t lo=1,hi=s.size;
             while (lo<hi && (s.data[lo]==' '||s.data[lo]=='\t')) lo++;
             while (hi>lo && (s.data[hi-1]==' '||s.data[hi-1]=='\t')) hi--;
             s=sub(s,lo,hi);
         }
-        if (spaces==1 && count) buf[n++]=' ';
+        if (count && (spaces==1 || spaces==PACK_SKIPPED || (spaces==PACK_GAPS && previous!=p->t[i].a.byte))) buf[n++]=' ';
+        previous=p->t[i].b.byte;
         if (decode && p->t[i].tag==T_STR) s=decoded(p->d,s);
         else if (caps && p->t[i].tag==T_ID) s=upper(p->d,s);
         memcpy(buf+n,s.data,s.size); n+=s.size; count++;
     }
     return (Str){buf,n};
+}
+V *operation_clause(Parser *p,size_t a,size_t b) {
+    V *n=node(p->d,N_OperationClause,range(p,a,b));
+    field(n,"text",strv(p->d,pack(p,a,b,PACK_GAPS,0,0))); return n;
 }
 Str name(Parser *p,int preserve) {
     size_t a=p->i,b=name_end(p,a);
@@ -129,7 +135,11 @@ static int infix_line(const Parser *p,size_t i) {
             if (at(p,end,"(")) depth++; else if (at(p,end,")")) depth--; end++;
         }
     } else return 0;
-    return at(p,end,"NOT")||has(p,end,F_INFIX_BP);
+    return at(p,end,"NOT") || has(p,end,F_INFIX_BP) || (at(p,end,"NET") && at(p,nonl(p,end+1),"INTERACT"));
+}
+int pathchk_option(const Parser *p,size_t i) {
+    return at(p,i,"PORTS") || at(p,i,"PRINT") || at(p,i,"NOFLOAT") || at(p,i,"BREAK") || at(p,i,"EXCLUDE") ||
+           at(p,i,"POWERNAME") || at(p,i,"GROUNDNAME") || at(p,i,"LABELNAME") || at(p,i,"BREAKNAME");
 }
 /* Keep the unit bound independent of the expression cursor. Error recovery
    can then skip just the failed statement without consuming the next rule. */
@@ -144,6 +154,7 @@ size_t unit_end(const Parser *p,size_t start,Mode mode,int expression) {
     size_t name_tail=name_end(p,start);
     size_t eq=nonl(p,name_tail),rhs=at(p,eq,"=") ? nonl(p,eq+1) : start;
     int modifiers=0,dfm_bracket=0,dfm=at(p,rhs,"DFM") && at(p,nonl(p,rhs+1),"PROPERTY");
+    size_t head_end=rhs; const ManualCommand *manual=manual_at(p,rhs,&head_end);
     int copy_list=at(p,rhs,"DFM") && at(p,nonl(p,rhs+1),"COPY");
     int dv=at(p,rhs,"DFM") && at(p,nonl(p,rhs+1),"DV");
     size_t variant=dv ? nonl(p,nonl(p,rhs+1)+1) : rhs;
@@ -155,6 +166,7 @@ size_t unit_end(const Parser *p,size_t start,Mode mode,int expression) {
                   !at(p,nonl(p,name_tail),"=");
     while (i<p->limit) {
         Tag t=p->t[i].tag;
+        if (i==rhs && manual && manual->route==M_OPERATION) { i=head_end; continue; }
         if (!depth && (t==T_PP||at(p,i,"{")||at(p,i,"}"))) break;
         if (!depth && t==T_AT) { if (mode==TOP && !expression) i++; break; }
         if (at(p,i,"]")||at(p,i,")")) { if (!depth) break; depth--; i++; continue; }
@@ -164,13 +176,25 @@ size_t unit_end(const Parser *p,size_t start,Mode mode,int expression) {
         }
         if (!depth && t==T_NL) {
             size_t j=nonl(p,i);
+            if (expression && has(p,j,F_MODIFIER_STARTERS) && infix_line(p,j) && !at(p,name_end(p,j),"BY")) break;
+            if (manual && manual->name && !strcmp(manual->name,"EXPAND TEXT") && !starts_line(p,j) &&
+                (i==head_end || at(p,j,"BY") || at(p,i-1,"BY") || at(p,j,"PRIMARY") || at(p,j,"CASE") ||
+                 at(p,i-1,"PRIMARY") || at(p,i-1,"CASE") || (part(p,j) && at(p,nonl(p,name_end(p,j)),"BY")))) {
+                i=j; continue;
+            }
+            if (expression && i>start && at(p,i-1,"NET") && at(p,j,"INTERACT")) { i=j; continue; }
+            if (at(p,rhs,"PATHCHK") && pathchk_option(p,j)) { i=j; continue; }
             if (at(p,start,"DEVICE") && device_option(p,j)) { i=j; continue; }
             if (dfm_bracket && at(p,j,"(")) break;
             if (j==override_arg && (at(p,j,"CMACRO")||at(p,j,"FMACRO"))) { i=j; continue; }
             if (boolean_list && at(p,j,"(") && p->t[j].a.column>p->t[start].a.column && !infix_line(p,j)) { i=j; continue; }
+            if (boolean_list && part(p,j) && p->t[j].a.column>p->t[rhs].a.column && !starts_line(p,j) && !op_start(p,j)) {
+                size_t after=name_end(p,j);
+                if (after>=p->limit || p->t[after].tag==T_NL || at(p,after,"}")) { i=j; continue; }
+            }
             if ((dv && at(p,j,"DVPARAMS")) || ((density || dv) && at(p,j,"RDB") &&
                 (mode!=TOP || at(p,variant,"ANALYZE") || p->t[j].a.column>p->t[start].a.column))) { i=j; continue; }
-            if (copy_list && j<p->limit && p->t[j].a.column>p->t[start].a.column &&
+            if (copy_list && j<p->limit &&
                 !starts_line(p,j) && !op_start(p,j) && !infix_line(p,j) && (at(p,j,"(")||part(p,j))) { i=j; continue; }
             if (at(p,rhs,"EXTENT") && i==rhs+1 && part(p,j)) {
                 size_t next=name_end(p,j);
@@ -207,6 +231,22 @@ size_t unit_end(const Parser *p,size_t start,Mode mode,int expression) {
         i++;
     }
     return i;
+}
+/* The grammar may claim a new line at a statement boundary, never across
+   an enclosing delimiter, preprocessor boundary, or narrowed expression. */
+void statement_lookahead(const Parser *p,Parser *look) {
+    *look=*p;
+    if (p->limit==p->window.end && p->limit<p->window.ceiling && p->t[p->limit].tag==T_NL)
+        look->limit=p->window.ceiling;
+}
+void claim_token(Parser *p,const Parser *look,size_t token) {
+    if (token>=look->limit) return;
+    if (token>=p->limit) {
+        size_t end=unit_end(look,token,p->window.mode,p->window.expression);
+        p->limit=p->window.end=end>token ? end : token+1;
+    } else if (!p->window.claimed) return;
+    /* Recovery skips confirmed syntax, not the rest of a speculative unit. */
+    if (p->window.claimed<=token) p->window.claimed=token+1;
 }
 V *scalar(Parser *p) {
     size_t a=p->i;

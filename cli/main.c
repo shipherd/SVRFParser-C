@@ -54,7 +54,11 @@ static int process(const char *path,Output mode,Config *config) {
         const svrf_value *items=svrf_field(svrf_root(r),"statements"); size_t i;
         for (i=0;i<svrf_count(items);i++) if (write_tree(out,svrf_at(items,i))||fputc('\n',out)==EOF) { rc=1; break; }
     }
-    else if (mode==FORMAT && !rc) rc=svrf_write_svrf(out,svrf_root(r)) || fputc('\n',out)==EOF;
+    else if (mode==FORMAT && !rc) {
+        const svrf_value *items=svrf_field(svrf_root(r),"statements");
+        int script=svrf_count(items)==1 && !strcmp(svrf_node_kind(svrf_at(items,0)),"TvfScript");
+        rc=svrf_write_svrf(out,svrf_root(r)) || (!script && fputc('\n',out)==EOF);
+    }
     else if (mode==DIAGNOSTICS) {
         if ((config->origins ? svrf_write_diagnostics_with_origins(out,r) : svrf_write_diagnostics(out,r)) || fputc('\n',out)==EOF) rc=1;
     }
